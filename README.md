@@ -37,6 +37,12 @@ python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ./run_demo.sh   # dashboard at http://localhost:8000
 ```
 
+## Hardware demo with a drone
+
+A DJI drone plays the role of the tower camera. `brew install mediamtx`, then `cd wildfire-iot && ./run_drone.sh`. The script starts an RTMP server, the broker, the backend and the dashboard, and prints the address to enter in DJI Fly (Transmission, Live Streaming Platforms, RTMP). The phone and the Mac must be in the same Wi-Fi network.
+
+The same detector runs on the Mac webcam with `./run_webcam.sh`: play a wildfire video on a phone or a second screen and point the camera at it.
+
 ## Credits
 
 - Smoke detector: [Pyronear](https://huggingface.co/pyronear/yolo11s_sensitive-detector), Apache-2.0.

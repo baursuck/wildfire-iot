@@ -39,3 +39,11 @@ IMG_SIZE = 1024
 CONF_THRESHOLD = 0.20       # per-frame detection threshold
 CONSECUTIVE_FRAMES = 3      # frames in a row with smoke before an alarm is raised
 ALARM_COOLDOWN_S = 120      # do not repeat alarms from the same tower more often than this
+
+# Live sources (webcam, drone stream): the frame-count filter above is meant for one frame per
+# minute, so live video uses time instead.
+LIVE_CONF_THRESHOLD = 0.25  # per-frame threshold for live video
+LIVE_CONFIRM_S = 2.0        # the same spot must stay detected this long before an alarm
+LIVE_MAX_GAP_S = 0.4        # misses shorter than this do not reset the candidate
+LIVE_MAX_JUMP = 0.08        # candidate may move at most this share of the frame width between frames
+GLARE_MAX_WHITE = 0.5       # drop a box if more than this share of its pixels is pure white

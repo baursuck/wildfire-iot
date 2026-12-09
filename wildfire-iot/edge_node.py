@@ -10,6 +10,7 @@ import math
 import os
 import re
 import subprocess
+import threading
 import time
 
 import cv2
@@ -26,20 +27,69 @@ def figlib_offset_min(path):
     return int(m.group(1)) // 60 if m else None
 
 
-def frame_source(source):
+def frame_source(source, mirror=False):
     """Yield (frame, ignition_offset_minutes_or_None)."""
     if os.path.isdir(source):
         files = sorted(glob.glob(os.path.join(source, "*.jpg")), key=lambda f: figlib_offset_min(f) or 0)
         for f in files:
             yield cv2.imread(f), figlib_offset_min(f)
         return
-    cap = cv2.VideoCapture(int(source) if source.isdigit() else source)
+    if source.isdigit() or source.startswith(("rtmp://", "rtsp://")):
+        yield from live_frames(int(source) if source.isdigit() else source, mirror)
+        return
+    cap = cv2.VideoCapture(source)
     while True:
         ok, frame = cap.read()
         if not ok:
             break
         yield frame, None
     cap.release()
+
+
+def live_frames(url, mirror=False):
+    """Live source (webcam index or drone stream): a reader thread keeps only the newest frame, so slow inference
+    never builds up delay. Waits for the stream to appear and reconnects if it drops."""
+    latest = {"frame": None, "n": 0}
+
+    def reader():
+        while True:
+            cap = cv2.VideoCapture(url)
+            if not cap.isOpened():
+                print(f"waiting for stream {url} ...")
+                time.sleep(2)
+                continue
+            print(f"stream connected: {url}")
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                if mirror:
+                    frame = cv2.flip(frame, 1)  # built-in webcam: mirror the picture, like a selfie camera
+                latest["frame"], latest["n"] = frame, latest["n"] + 1
+            cap.release()
+            print("stream lost, reconnecting ...")
+            time.sleep(1)
+
+    threading.Thread(target=reader, daemon=True).start()
+    seen, last_new, warned = 0, time.time(), False
+    while True:
+        if latest["n"] == seen:
+            # No new frame yet: keep the preview window responsive (Esc closes it) instead of freezing.
+            if cv2.waitKey(1) & 0xFF == 27:
+                return
+            time.sleep(0.01)
+            if not warned and time.time() - last_new > 3:
+                print("no frames from the camera for 3 s (camera asleep or disconnected?)")
+                warned = True
+            continue
+        seen, last_new, warned = latest["n"], time.time(), False
+        yield latest["frame"], None
+
+
+def is_glare(frame, box):
+    """A blown-out white patch (lamp or window reflected in a screen) is not smoke."""
+    crop = frame[max(box[1], 0):box[3], max(box[0], 0):box[2]]
+    return crop.size > 0 and (crop.min(axis=2) >= 250).mean() > config.GLARE_MAX_WHITE
 
 
 def azimuth_deg(cx, width, tower):
@@ -54,7 +104,7 @@ def jpeg_bytes(img, width, quality):
     return buf.tobytes()
 
 
-def draw_hud(img, tower_id, tower, boxes, alarm, streak, offset_min, fps, uplink, raw):
+def draw_hud(img, tower_id, tower, boxes, alarm, streak, offset_min, fps, uplink, raw, progress=None):
     h, w = img.shape[:2]
     s = w / 1280
     font = cv2.FONT_HERSHEY_SIMPLEX
@@ -100,7 +150,7 @@ def draw_hud(img, tower_id, tower, boxes, alarm, streak, offset_min, fps, uplink
         cv2.putText(img, "ALARM  ->  published to MQTT  wildfire/" + tower_id + "/detection",
                     (int(16 * s), h - int(19 * s)), font, 0.8 * s, (255, 255, 255), max(1, int(2 * s)), cv2.LINE_AA)
     elif streak:
-        msg = f"smoke candidate  {streak}/{config.CONSECUTIVE_FRAMES} frames"
+        msg = f"smoke candidate  {progress or f'{streak}/{config.CONSECUTIVE_FRAMES} frames'}"
         cv2.putText(img, msg, (int(16 * s), h - int(20 * s)), font, 0.7 * s, (0, 200, 255), max(1, int(2 * s)), cv2.LINE_AA)
 
 
@@ -111,6 +161,7 @@ def main():
     ap.add_argument("--fps", type=float, default=0, help="limit processing rate (replay speed for frame folders)")
     ap.add_argument("--save", help="write annotated H.264 video here")
     ap.add_argument("--show", action="store_true", help="show a live window")
+    ap.add_argument("--mirror", action="store_true", help="flip a live picture horizontally")
     ap.add_argument("--device", default="mps")
     args = ap.parse_args()
 
@@ -136,12 +187,14 @@ def main():
     writer = None
     tmp_path = None
     streak, alarms, frames, raw = 0, 0, 0, 0
+    live = args.source.isdigit() or args.source.startswith(("rtmp://", "rtsp://"))
+    track = None
     last_alarm = -1e9
     alarm_frames_left = 0
     started = last_hb = time.time()
     fps = 0.0
 
-    for frame, offset in frame_source(args.source):
+    for frame, offset in frame_source(args.source, args.mirror):
         t0 = time.time()
         h, w = frame.shape[:2]
         # What a camera would push upstream if it streamed video instead of events.
@@ -150,7 +203,27 @@ def main():
         r = model.predict(frame, imgsz=config.IMG_SIZE, conf=config.CONF_THRESHOLD, iou=0.01,
                           device=args.device, verbose=False)[0]
         boxes = [(*map(int, b.xyxy[0].tolist()), float(b.conf)) for b in r.boxes]
-        streak = streak + 1 if boxes else 0
+        progress = None
+        if live:
+            # Live video runs at tens of frames per second, so "N frames in a row" is a fraction of
+            # a second. Require the same spot to stay detected for LIVE_CONFIRM_S seconds instead:
+            # screen glare and reflections flicker and jump, a smoke column stays in place.
+            boxes = [b for b in boxes if b[4] >= config.LIVE_CONF_THRESHOLD and not is_glare(frame, b)]
+            now = time.time()
+            if boxes:
+                best = max(boxes, key=lambda b: b[4])
+                c = ((best[0] + best[2]) / 2, (best[1] + best[3]) / 2)
+                if track and math.hypot(c[0] - track["c"][0], c[1] - track["c"][1]) < config.LIVE_MAX_JUMP * w:
+                    track["c"], track["last"] = c, now
+                else:
+                    track = {"c": c, "start": now, "last": now}
+            elif track and now - track["last"] > config.LIVE_MAX_GAP_S:
+                track = None
+            held = now - track["start"] if track else 0
+            streak = config.CONSECUTIVE_FRAMES if held >= config.LIVE_CONFIRM_S and boxes else int(bool(track))
+            progress = f"{held:.1f}/{config.LIVE_CONFIRM_S:.0f} s"
+        else:
+            streak = streak + 1 if boxes else 0
 
         alarm_now = False
         if streak >= config.CONSECUTIVE_FRAMES and time.time() - last_alarm > config.ALARM_COOLDOWN_S:
@@ -162,7 +235,7 @@ def main():
         dt = time.time() - t0
         fps = 0.9 * fps + 0.1 * (1 / max(dt, 1e-3)) if frames > 1 else 1 / max(dt, 1e-3)
 
-        draw_hud(frame, args.tower, tower, boxes, alarm_frames_left > 0, streak, offset, fps, uplink, raw)
+        draw_hud(frame, args.tower, tower, boxes, alarm_frames_left > 0, streak, offset, fps, uplink, raw, progress)
         alarm_frames_left = max(0, alarm_frames_left - 1)
 
         if alarm_now:
